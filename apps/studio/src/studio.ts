@@ -931,6 +931,7 @@ async function loadExample({ id, file, name }: StudioExample): Promise<void> {
     const response = await fetch(`../examples/${file}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
+    await loadFilmFontsFor(text);
     if (serial === requestSerial) applyResult(parseDocument(text), name, text, true);
   } catch (error) {
     if (serial === requestSerial) applyResult(loadFailure('LOAD', error), name, undefined, true);
@@ -947,6 +948,7 @@ async function loadFile(file: File | undefined): Promise<void> {
   shellView.markSource(null);
   try {
     const text = await file.text();
+    await loadFilmFontsFor(text);
     if (serial === requestSerial) applyResult(parseDocument(text), file.name, text);
   } catch (error) {
     if (serial === requestSerial) applyResult(loadFailure('FILE', error), file.name);
@@ -1538,9 +1540,11 @@ window.renderAt = (f) => {
 };
 window.studioFrame = () => (currentFrameState ? structuredClone(currentFrameState) : null);
 /**
- * The film fonts declared in studio.css load on first use. Request every face
- * before the first frame so text measurement and pixels match the headless
- * export instead of a fallback font.
+ * The film fonts declared in film-fonts.css load on first use, one
+ * unicode-range tier at a time. Request every face before the first frame so
+ * text measurement and pixels match the headless export instead of a fallback
+ * font. Without text, `load` fetches the core tier, which covers the interface
+ * and the shipped examples.
  */
 async function loadFilmFonts(): Promise<void> {
   try {
@@ -1555,6 +1559,27 @@ async function loadFilmFonts(): Promise<void> {
   }
   await document.fonts.ready;
 }
+/**
+ * Load the tiers of every face that a document's characters need before its
+ * first frame. Only those faces are awaited, not the whole FontFaceSet, so a
+ * document chosen during startup is not held up by the startup fonts.
+ */
+async function loadFilmFontsFor(text: string): Promise<void> {
+  try {
+    await Promise.all(
+      FILM_FONT_FACES.map((face) => document.fonts.load(filmFontQuery(face), text)),
+    );
+  } catch (error) {
+    // The frame draws with a fallback; loadingdone redraws if the tier arrives.
+    console.warn('Film font tiers failed to load for this document.', error);
+  }
+}
+// An edit can bring in a character from a tier not loaded yet: its frame was
+// drawn with a fallback while the tier downloaded. Each frame measures its
+// text afresh, so drawing the current frame again is enough.
+document.fonts.addEventListener('loadingdone', () => {
+  if (renderer && !loading) setFrame(playback.frame, false);
+});
 applyTheme(theme, false);
 clearStudio();
 const startupSerial = requestSerial;

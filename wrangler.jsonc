@@ -1,0 +1,13 @@
+// Cloudflare Workers static assets: the production build of the director
+// workspace. Build with `npm run build`, deploy with `npx wrangler deploy`.
+// public/_redirects sends / to /demo/; public/_headers sets caching.
+{
+  "name": "relgraph-studio",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+  },
+  "routes": [{ "pattern": "relgraph.orangely.xyz", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+}

@@ -36,11 +36,27 @@
 // charset.txt is what was requested; coverage.txt is what every output face
 // really contains (the sources lack a few requested punctuation marks).
 //
+// The workspace serves the same faces split in three tiers with CSS
+// unicode-range, so a visit downloads only what its text needs (about 1 MB
+// instead of 11 MB for the shipped examples). Run after any change to the
+// vendored fonts, the examples or the workspace copy; it needs only fontTools:
+//
+//   node scripts/subset-fonts.mjs --web --python .venv-fonts/bin/python
+//
+//   - core: every non-hanzi character, plus every character of the shipped
+//     examples and the workspace and renderer copy (WEB_CORE_SOURCES);
+//   - common: the remaining GB 2312 level-1 hanzi;
+//   - rare: everything else the vendored subset covers.
+//
+// Each tier is cut from the vendored file itself, so its glyphs are the ones
+// the headless exporter draws. Output: demo/fonts/*.woff2, demo/fonts/fonts.json
+// and the @font-face rules in demo/film-fonts.css.
+//
 // Output is deterministic for the same sources, charset and tool versions:
 // fontTools keeps the source timestamps and Brotli compression is stable.
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -48,6 +64,8 @@ import { promisify } from 'node:util';
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
 const fontsDir = join(root, 'packages/render/fonts');
+const webFontsDir = join(root, 'demo/fonts');
+const webFontsCss = join(root, 'demo/film-fonts.css');
 
 /** Faces the renderer requests; weights match each source's OS/2 weight class. */
 export const FACES = [
@@ -200,6 +218,146 @@ async function writeCoverage(python) {
   return { file: 'coverage.txt', characters: chars.length, sha256: sha256(text) };
 }
 
+/**
+ * Where the core web tier takes its characters from, besides every shipped
+ * example: the workspace page and the TypeScript sources (not tests) of the
+ * workspace, the core and the renderer, which hold the interface copy,
+ * diagnostics, style sheets and renderer captions.
+ */
+export const WEB_CORE_SOURCES = ['examples/manifest.json', 'demo/index.html'];
+export const WEB_CORE_SOURCE_DIRS = ['apps/studio/src', 'packages/core/src', 'packages/render/src'];
+
+export const WEB_TIERS = ['core', 'common', 'rare'];
+
+const isHan = (ch) => /\p{Script=Han}/u.test(ch);
+
+/** The characters of each web tier: disjoint, and together the whole charset. */
+export async function buildWebTiers(chars) {
+  const core = new Set(chars.filter((ch) => !isHan(ch)));
+  const examples = (await readdir(join(root, 'examples')))
+    .filter((file) => file.endsWith('.json'))
+    .map((file) => `examples/${file}`);
+  const sources = [];
+  for (const dir of WEB_CORE_SOURCE_DIRS)
+    for (const file of await readdir(join(root, dir), { recursive: true }))
+      if (file.endsWith('.ts') && !file.endsWith('.test.ts')) sources.push(`${dir}/${file}`);
+  sources.sort();
+  const wanted = new Set(chars);
+  for (const path of [...new Set([...examples, ...WEB_CORE_SOURCES, ...sources])])
+    for (const ch of await readFile(join(root, path), 'utf8')) if (wanted.has(ch)) core.add(ch);
+  const level1 = new Set(gb2312(0xb0, 0xd7, 0xf9));
+  const common = chars.filter((ch) => level1.has(ch) && !core.has(ch));
+  const commonSet = new Set(common);
+  const rare = chars.filter((ch) => !core.has(ch) && !commonSet.has(ch));
+  return { core: chars.filter((ch) => core.has(ch)), common, rare };
+}
+
+/** A CSS unicode-range value for sorted characters, with consecutive code points merged. */
+export function unicodeRange(chars) {
+  const parts = [];
+  const hex = (cp) => cp.toString(16).toUpperCase();
+  let start, end;
+  for (const cp of chars.map((ch) => ch.codePointAt(0))) {
+    if (end !== undefined && cp === end + 1) end = cp;
+    else {
+      if (start !== undefined)
+        parts.push(start === end ? `U+${hex(start)}` : `U+${hex(start)}-${hex(end)}`);
+      start = end = cp;
+    }
+  }
+  if (start !== undefined)
+    parts.push(start === end ? `U+${hex(start)}` : `U+${hex(start)}-${hex(end)}`);
+  return parts.join(', ');
+}
+
+async function writeWebFonts(python) {
+  const tools = await checkTools(python);
+  const chars = await buildCharset();
+  const tiers = await buildWebTiers(chars);
+  await rm(webFontsDir, { recursive: true, force: true });
+  await mkdir(webFontsDir, { recursive: true });
+  const vendored = JSON.parse(await readFile(join(fontsDir, 'fonts.json'), 'utf8'));
+  const files = [];
+  const rules = [];
+  for (const face of FACES) {
+    const input = join(fontsDir, face.file);
+    const inputBytes = await readFile(input);
+    const expected = vendored.faces.find((f) => f.file === face.file);
+    if (!expected || expected.sha256 !== sha256(inputBytes))
+      throw new Error(`${face.file} does not match packages/render/fonts/fonts.json`);
+    for (const tier of WEB_TIERS) {
+      const file = face.file.replace(/\.subset\.woff2$/, `.${tier}.woff2`);
+      const output = join(webFontsDir, file);
+      const unicodes = tiers[tier].map((ch) => ch.codePointAt(0).toString(16)).join(',');
+      await run(
+        python,
+        [
+          '-m',
+          'fontTools.subset',
+          input,
+          `--unicodes=${unicodes}`,
+          `--output-file=${output}`,
+          '--flavor=woff2',
+          // The same options as the vendored subsets, so the glyphs stay the same.
+          '--layout-features=*',
+          '--name-IDs=*',
+          '--name-legacy',
+          '--name-languages=*',
+          '--notdef-outline',
+          '--no-hinting',
+          '--desubroutinize',
+        ],
+        { maxBuffer: 64 * 1024 * 1024 },
+      );
+      const bytes = await readFile(output);
+      files.push({
+        family: face.family,
+        weight: face.weight,
+        tier,
+        file,
+        bytes: bytes.length,
+        sha256: sha256(bytes),
+        from: { file: face.file, sha256: expected.sha256 },
+      });
+      rules.push(
+        `@font-face { font-family: "${face.family}"; font-style: normal; font-weight: ${face.weight}; font-display: block; src: url("./fonts/${file}") format("woff2"); unicode-range: ${unicodeRange(tiers[tier])}; }`,
+      );
+      console.log(`${file}: ${(bytes.length / 1024).toFixed(0)} KiB`);
+    }
+  }
+  const manifest = {
+    note: 'Generated by scripts/subset-fonts.mjs --web; do not edit by hand.',
+    license: 'OFL-1.1',
+    tools,
+    tiers: Object.fromEntries(
+      WEB_TIERS.map((tier) => [
+        tier,
+        { characters: tiers[tier].length, sha256: sha256(tiers[tier].join('')) },
+      ]),
+    ),
+    files,
+  };
+  await copyFile(join(fontsDir, 'LICENSE'), join(webFontsDir, 'LICENSE'));
+  await writeFile(join(webFontsDir, 'fonts.json'), JSON.stringify(manifest, null, 2) + '\n');
+  await writeFile(
+    webFontsCss,
+    [
+      '/* Generated by scripts/subset-fonts.mjs --web; do not edit by hand.',
+      '   The vendored film fonts (packages/render/fonts, SIL OFL 1.1) split in',
+      '   three tiers by unicode-range: the browser downloads a tier only when',
+      '   text needs one of its characters. Glyphs are cut from the same files',
+      '   the headless exporter registers under the same names. */',
+      ...rules,
+      '',
+    ].join('\n'),
+  );
+  const sizes = WEB_TIERS.map(
+    (tier) =>
+      `${tier} ${(files.filter((f) => f.tier === tier).reduce((n, f) => n + f.bytes, 0) / 1024 / 1024).toFixed(2)} MiB (${tiers[tier].length} characters)`,
+  );
+  console.log(sizes.join(' · '));
+}
+
 async function main() {
   const chars = await buildCharset();
   const text = charsetText(chars);
@@ -210,6 +368,10 @@ async function main() {
       console.error('packages/render/fonts/charset.txt is out of date; regenerate the fonts.');
       process.exitCode = 1;
     } else console.log(`charset.txt is current (${chars.length} characters).`);
+    return;
+  }
+  if (process.argv.includes('--web')) {
+    await writeWebFonts(option('--python') ?? 'python3');
     return;
   }
   if (process.argv.includes('--coverage-only')) {

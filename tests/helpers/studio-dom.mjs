@@ -237,7 +237,8 @@ export function createSimulatedStudioDom({
     activeElement: null,
     documentElement: new Element('html'),
     body: new Element('body'),
-    fonts: { ready: fonts, load: loadFont },
+    // An EventTarget, as FontFaceSet is: the studio redraws on loadingdone.
+    fonts: Object.assign(new EventTarget(), { ready: fonts, load: loadFont }),
     getElementById(id) {
       if (id === missingId) return null;
       if (!elements.has(id)) {
