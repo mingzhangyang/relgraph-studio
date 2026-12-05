@@ -252,6 +252,66 @@ const literatureFrames = Math.ceil(
   documents.literature.presentation.reduce((sum, shot) => sum + shot.durationSec, 0) * FPS - 1e-9,
 );
 
+await check('escaped rare-tier glyphs finish loading before the imported first frame', async () => {
+  const { context, page } = await openStudio();
+  try {
+    const rare = '\u946b';
+    const data = structuredClone(documents.literature);
+    data.meta.title = rare;
+    const content = JSON.stringify(data).replaceAll(rare, '\\u946b');
+    assert.ok(!content.includes(rare), 'fixture uses only escaped occurrences of the glyph');
+    await page.evaluate((glyph) => {
+      const load = document.fonts.load.bind(document.fonts);
+      const calls = [];
+      let release;
+      const gate = new Promise((resolve) => {
+        release = resolve;
+      });
+      window.fontRegression = { calls, release };
+      document.fonts.load = async (query, text) => {
+        if (!text?.includes(glyph)) return load(query, text);
+        calls.push(query);
+        const faces = await load(query, text);
+        await gate;
+        return faces;
+      };
+    }, rare);
+    assert.equal(
+      await page.evaluate(
+        (glyph) => document.fonts.check('400 16px "Noto Sans CJK SC"', glyph),
+        rare,
+      ),
+      false,
+      'rare tier starts cold',
+    );
+    await page.locator('#fileInput').setInputFiles({
+      name: 'escaped-rare.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(content),
+    });
+    await page.waitForFunction(
+      () =>
+        window.fontRegression.calls.length > 0 ||
+        document.getElementById('sourceName').textContent === 'escaped-rare.json',
+    );
+    assert.equal(await page.evaluate(() => window.fontRegression.calls.length), 5);
+    assert.equal(await status(page), 'loading', 'first frame must wait for font loads');
+    await page.evaluate(() => window.fontRegression.release());
+    await waitReady(page);
+    assert.equal(await status(page), 'ready');
+    assert.equal(await frameNumber(page), 0);
+    assert.ok(
+      await page.evaluate(
+        (glyph) => window.fontRegression.calls.every((query) => document.fonts.check(query, glyph)),
+        rare,
+      ),
+      'all requested rare tiers are loaded at frame zero',
+    );
+  } finally {
+    await context.close();
+  }
+});
+
 {
   const { context, page, problems } = await openStudio({ colorScheme: 'dark' });
 

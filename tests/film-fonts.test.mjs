@@ -2,7 +2,15 @@ import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { buildCharset, charsetText, FACES, TEXT_SOURCES } from '../scripts/subset-fonts.mjs';
+import {
+  buildCharset,
+  buildWebTiers,
+  charsetText,
+  FACES,
+  TEXT_SOURCES,
+  unicodeRange,
+  WEB_TIERS,
+} from '../scripts/subset-fonts.mjs';
 import { FONT_STACKS } from '../packages/render/src/backends/canvas2d.ts';
 import { FILM_FONT_FACES, FILM_FONT_FAMILIES } from '../packages/render/src/fonts.ts';
 
@@ -59,19 +67,86 @@ test('the subset charset covers the examples and renderer text and is current', 
   assert.ok(hanzi >= 6763 && hanzi < 7500, `${hanzi} hanzi`);
 });
 
-test('the workspace declares every face with the same family, weight and file', async () => {
-  const css = await readFile(new URL('../demo/studio.css', import.meta.url), 'utf8');
+const webDir = new URL('../demo/fonts/', import.meta.url);
+const webManifest = JSON.parse(await readFile(new URL('fonts.json', webDir), 'utf8'));
+
+/** Code points of a CSS unicode-range value. */
+function rangeCodePoints(value) {
+  const out = [];
+  for (const part of value.split(',')) {
+    const [first, last = first] = part.trim().slice(2).split('-');
+    for (let cp = parseInt(first, 16); cp <= parseInt(last, 16); cp += 1) out.push(cp);
+  }
+  return out;
+}
+
+test('the workspace serves every vendored face in three disjoint unicode-range tiers', async () => {
+  // A failure here means the vendored fonts changed: regenerate the tiers with
+  // `scripts/subset-fonts.mjs --web`. New interface text needs no regeneration:
+  // every character is in some tier, and a stale core tier only costs size.
+  const studioCss = await readFile(new URL('../demo/studio.css', import.meta.url), 'utf8');
+  assert.match(studioCss, /@import url\("\.\/film-fonts\.css"\);/);
+  assert.doesNotMatch(studioCss, /@font-face/);
+  const css = await readFile(new URL('../demo/film-fonts.css', import.meta.url), 'utf8');
   const rules = [...css.matchAll(/@font-face\s*\{([^}]*)\}/g)].map(([, body]) => ({
     family: /font-family:\s*"([^"]+)"/.exec(body)?.[1],
     weight: Number(/font-weight:\s*(\d+)/.exec(body)?.[1]),
-    file: /url\("\.\.\/packages\/render\/fonts\/([^"]+)"\)/.exec(body)?.[1],
+    file: /url\("\.\/fonts\/([^"]+)"\)/.exec(body)?.[1],
     display: /font-display:\s*(\w+)/.exec(body)?.[1],
+    range: /unicode-range:\s*([^;]+);/.exec(body)?.[1] ?? '',
   }));
+  const expected = FILM_FONT_FACES.flatMap((face) =>
+    WEB_TIERS.map(
+      (tier) =>
+        `${face.name}|${face.weight}|${face.file.replace('.subset.woff2', `.${tier}.woff2`)}`,
+    ),
+  );
   assert.deepEqual(
     rules.map(({ family, weight, file }) => `${family}|${weight}|${file}`),
-    FILM_FONT_FACES.map(faceKey),
+    expected,
   );
   for (const rule of rules) assert.equal(rule.display, 'block', rule.file);
+
+  // Every face splits the vendored charset into the same disjoint tiers.
+  const charset = (await readFile(new URL('charset.txt', fontsDir), 'utf8'))
+    .replaceAll('\n', '')
+    .split('')
+    .map((ch) => ch.codePointAt(0));
+  const tierRanges = rules.slice(0, WEB_TIERS.length).map((rule) => rule.range);
+  const all = tierRanges.flatMap(rangeCodePoints);
+  assert.equal(new Set(all).size, all.length, 'tiers overlap');
+  assert.deepEqual(
+    [...all].sort((a, b) => a - b),
+    [...new Set(charset)].sort((a, b) => a - b),
+  );
+  for (let i = 0; i < rules.length; i += 1)
+    assert.equal(rules[i].range, tierRanges[i % WEB_TIERS.length], rules[i].file);
+
+  // Every tier file is the one generated, cut from the current vendored face.
+  assert.deepEqual(
+    webManifest.files.map((f) => f.file),
+    rules.map((rule) => rule.file),
+  );
+  for (const file of webManifest.files) {
+    const bytes = await readFile(new URL(file.file, webDir));
+    assert.equal(bytes.subarray(0, 4).toString('latin1'), 'wOF2', file.file);
+    assert.equal(bytes.length, file.bytes, file.file);
+    assert.equal(sha256(bytes), file.sha256, file.file);
+    const source = manifest.faces.find((face) => face.file === file.from.file);
+    assert.equal(file.from.sha256, source?.sha256, file.file);
+  }
+  const license = await readFile(new URL('LICENSE', webDir), 'utf8');
+  assert.match(license, /SIL OPEN FONT LICENSE Version 1\.1/);
+});
+
+test('the web font tiers follow the tier rules', async () => {
+  const tiers = await buildWebTiers(await buildCharset());
+  // Everything outside the Han script is in the core tier, and the common tier
+  // is GB 2312 level 1 only.
+  for (const tier of ['common', 'rare'])
+    for (const ch of tiers[tier]) assert.ok(/\p{Script=Han}/u.test(ch), `${tier}: ${ch}`);
+  for (const ch of '红楼梦贾宝玉激酶') assert.ok(tiers.core.includes(ch), ch);
+  assert.match(unicodeRange(['a', 'b', 'c', 'e']), /^U\+61-63, U\+65$/);
 });
 
 test('coverage.txt lists the glyphs every face has and covers the examples', async () => {
