@@ -931,8 +931,8 @@ async function loadExample({ id, file, name }: StudioExample): Promise<void> {
     const response = await fetch(`../examples/${file}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
-    await loadFilmFontsFor(text);
-    if (serial === requestSerial) applyResult(parseDocument(text), name, text, true);
+    const result = await parseDocumentWithFonts(text);
+    if (serial === requestSerial) applyResult(result, name, text, true);
   } catch (error) {
     if (serial === requestSerial) applyResult(loadFailure('LOAD', error), name, undefined, true);
   }
@@ -948,8 +948,8 @@ async function loadFile(file: File | undefined): Promise<void> {
   shellView.markSource(null);
   try {
     const text = await file.text();
-    await loadFilmFontsFor(text);
-    if (serial === requestSerial) applyResult(parseDocument(text), file.name, text);
+    const result = await parseDocumentWithFonts(text);
+    if (serial === requestSerial) applyResult(result, file.name, text);
   } catch (error) {
     if (serial === requestSerial) applyResult(loadFailure('FILE', error), file.name);
   }
@@ -1558,6 +1558,13 @@ async function loadFilmFonts(): Promise<void> {
     console.warn('Film fonts failed to load; frames use fallback fonts.', error);
   }
   await document.fonts.ready;
+}
+async function parseDocumentWithFonts(text: string): Promise<LoadResult> {
+  const result = parseDocument(text);
+  // JSON may encode a visible glyph as an ASCII Unicode escape. Reserialize
+  // the decoded JSON so FontFaceSet sees the actual characters in the document.
+  if (result.valid) await loadFilmFontsFor(JSON.stringify(JSON.parse(text)));
+  return result;
 }
 /**
  * Load the tiers of every face that a document's characters need before its
